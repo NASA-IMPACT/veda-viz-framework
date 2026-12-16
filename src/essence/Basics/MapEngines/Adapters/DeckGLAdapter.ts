@@ -44,6 +44,12 @@ import type {
     MapScreenshotResult
 } from '../IMapEngine'
 import { MAP_ENGINE } from '../types/engine'
+import {
+    SCALE_BAR_MAX_WIDTH_PX,
+    localizedScaleBarLabelFor,
+    plainScaleBarLabel,
+    scaleBarFor,
+} from '../scaleBarModel'
 import type { MapEngineType } from '../types/engine'
 import type { LatLng, LatLngLike, BoundsLike, PointLike } from '../types/geometry'
 import type {
@@ -114,6 +120,8 @@ interface BasemapStyle {
 }
 
 interface BasemapInstance {
+    unproject(point: [number, number]): { distanceTo(other: unknown): number }
+    getLanguage?(): string | string[] | null | undefined
     /** Attach a deck.gl `MapboxOverlay` (or any IControl) to the map, at a corner when given. */
     addControl(control: object, position?: string): void
     /** Detach a previously added control from the map. */
@@ -242,9 +250,6 @@ type BasemapControlCtors = {
 
 const DEFAULT_SCALE_BAR_POSITION: BasemapControlPosition = 'bottom-left'
 const DEFAULT_COMPASS_POSITION: BasemapControlPosition = 'top-right'
-
-/** The element the basemap library draws its scale bar into. */
-const SCALE_BAR_SELECTOR = '.maplibregl-ctrl-scale, .mapboxgl-ctrl-scale'
 
 /**
  * Tilt, in degrees, beyond which a capture carries no scale bar. A tilted
@@ -1000,13 +1005,6 @@ export class DeckGLAdapter implements IMapEngine<Deck, Layer, PickingInfo> {
         })
     }
 
-    /**
-     * The scale bar the basemap library is drawing, scaled from CSS pixels to
-     * the pixels of an image `imageWidth` wide, so a capture carries a bar
-     * that reads exactly as the screen does. Null without a configured bar,
-     * on a view tilted past {@link SCALE_BAR_MAX_PITCH_DEG}, or when the
-     * library has not drawn one.
-     */
     /** The bearing for an export's north arrow, when a compass is configured. */
     private _readCompass(): ExportCompass | null {
         if (!this._basemapOptions?.controls?.compass?.show) return null
@@ -1016,14 +1014,25 @@ export class DeckGLAdapter implements IMapEngine<Deck, Layer, PickingInfo> {
     private _readScaleBar(imageWidth: number): ExportScaleBar | null {
         if (!this._basemapOptions?.controls?.scaleBar?.show) return null
         if (Math.abs(this._viewState.pitch ?? 0) > SCALE_BAR_MAX_PITCH_DEG) return null
-        const el = this._container?.querySelector<HTMLElement>(SCALE_BAR_SELECTOR)
-        if (!el) return null
-        const label = (el.textContent ?? '').replace(/\u00a0/g, ' ').trim()
-        // The library sets the bar's length as an inline width.
-        const cssWidth = parseFloat(el.style.width) || el.offsetWidth
-        const containerWidth = this._container.clientWidth
-        if (!label || !(cssWidth > 0) || !(containerWidth > 0) || !(imageWidth > 0)) return null
-        return { label, widthPx: (cssWidth * imageWidth) / containerWidth }
+        const basemap = this._basemap
+        const containerWidth = this._container?.clientWidth ?? 0
+        const containerHeight = this._container?.clientHeight ?? 0
+        if (!basemap || !(containerWidth > 0) || !(containerHeight > 0) || !(imageWidth > 0)) return null
+        const y = containerHeight / 2
+        const left = basemap.unproject([(containerWidth - SCALE_BAR_MAX_WIDTH_PX) / 2, y])
+        const right = basemap.unproject([(containerWidth + SCALE_BAR_MAX_WIDTH_PX) / 2, y])
+        const formatLabel =
+            this._basemapOptions.provider === 'mapbox'
+                ? localizedScaleBarLabelFor(basemap.getLanguage?.())
+                : plainScaleBarLabel
+        const bar = scaleBarFor(
+            left.distanceTo(right),
+            SCALE_BAR_MAX_WIDTH_PX,
+            this._basemapOptions.controls.scaleBar.units,
+            formatLabel
+        )
+        if (!bar) return null
+        return { label: bar.label, widthPx: (bar.widthPx * imageWidth) / containerWidth }
     }
 
     /**
@@ -2689,7 +2698,7 @@ export class DeckGLAdapter implements IMapEngine<Deck, Layer, PickingInfo> {
         if (controls.scaleBar?.show) {
             if (ScaleControl) {
                 map.addControl(
-                    new ScaleControl({ maxWidth: 100, unit: controls.scaleBar.units ?? 'metric' }),
+                    new ScaleControl({ maxWidth: SCALE_BAR_MAX_WIDTH_PX, unit: controls.scaleBar.units ?? 'metric' }),
                     controls.scaleBar.position ?? DEFAULT_SCALE_BAR_POSITION
                 )
             } else {

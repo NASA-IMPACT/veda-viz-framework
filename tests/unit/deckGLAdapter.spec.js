@@ -1067,25 +1067,29 @@ test.describe('DeckGLAdapter', () => {
             })
         })
 
-        // The bar the library draws is the one the user saw, so the capture
-        // reports that bar, not a second measurement: its label verbatim and
-        // its length rescaled from CSS pixels to the image's.
+        // The capture measures the bar the way the library's control does:
+        // the ground distance across 100 CSS px on the centre row, rounded
+        // down, with the length rescaled from CSS pixels to the image's.
         test.describe('scale bar', () => {
-            const captureWith = async ({ controls, pitch = 0, bar, containerWidth = 500, canvasWidth = 1000 }) => {
+            const captureWith = async ({
+                controls,
+                provider = 'maplibre',
+                pitch = 0,
+                meters = 734000,
+                language,
+                containerWidth = 500,
+                containerHeight = 300,
+                canvasWidth = 1000,
+            }) => {
                 const adapter = makeAdapter()
                 adapter._viewState.pitch = pitch
                 adapter._isOverlayMode = true
-                adapter._basemapOptions = { provider: 'maplibre', style: 'style://a', ...(controls ? { controls } : {}) }
+                adapter._basemapOptions = { provider, style: 'style://a', ...(controls ? { controls } : {}) }
                 const container = document.createElement('div')
                 Object.defineProperty(container, 'clientWidth', { value: containerWidth })
-                if (bar) {
-                    const el = document.createElement('div')
-                    el.className = 'maplibregl-ctrl maplibregl-ctrl-scale'
-                    el.style.width = bar.width
-                    el.innerHTML = bar.html
-                    container.appendChild(el)
-                }
+                Object.defineProperty(container, 'clientHeight', { value: containerHeight })
                 adapter._container = container
+                const unprojected = []
                 let renderHandler = null
                 adapter._basemap = {
                     once: (_type, handler) => { renderHandler = handler },
@@ -1095,34 +1099,61 @@ test.describe('DeckGLAdapter', () => {
                         height: 400,
                         toBlob: (callback, type) => callback(new Blob(['x'], { type })),
                     }),
+                    unproject: (point) => {
+                        unprojected.push(point)
+                        return { distanceTo: () => meters }
+                    },
+                    getLanguage: () => language,
                 }
-                return (await adapter.captureScreenshot()).scaleBar
+                return { bar: (await adapter.captureScreenshot()).scaleBar, unprojected }
             }
 
-            test("reports the library's label and the bar's length in image pixels", async () => {
-                const bar = await captureWith({
-                    controls: { scaleBar: { show: true } },
-                    bar: { width: '80px', html: '500&nbsp;m' },
-                })
-                expect(bar).toEqual({ label: '500 m', widthPx: 160 })
+            test('measures 100 px across the centre row and reports the length in image pixels', async () => {
+                const { bar, unprojected } = await captureWith({ controls: { scaleBar: { show: true } } })
+                expect(unprojected).toEqual([[200, 150], [300, 150]])
+                expect(bar.label).toBe('500 km')
+                // 100 px * 500 / 734 on screen, doubled for a 1000 px image of a 500 px map.
+                expect(bar.widthPx).toBeCloseTo((100 * 500 * 2) / 734, 6)
             })
 
-            test('is null without a configured bar, even if one is in the DOM', async () => {
-                const bar = { width: '80px', html: '500&nbsp;m' }
-                expect(await captureWith({ bar })).toBeNull()
-                expect(await captureWith({ controls: { scaleBar: { show: false } }, bar })).toBeNull()
+            test('takes its units from the config', async () => {
+                const { bar } = await captureWith({
+                    controls: { scaleBar: { show: true, units: 'imperial' } },
+                    meters: 1000,
+                })
+                expect(bar.label).toBe('3000 ft')
+            })
+
+            test('a Mapbox basemap labels in the map language, as its control does', async () => {
+                const controls = { scaleBar: { show: true } }
+                const mapbox = await captureWith({ controls, provider: 'mapbox', meters: 1500000, language: 'en' })
+                const maplibre = await captureWith({ controls, provider: 'maplibre', meters: 1500000, language: 'en' })
+                expect(mapbox.bar.label).toBe('1,000 km')
+                expect(maplibre.bar.label).toBe('1000 km')
+                expect(mapbox.bar.widthPx).toBe(maplibre.bar.widthPx)
+            })
+
+            test('is null without a configured bar, and measures nothing', async () => {
+                for (const controls of [undefined, { scaleBar: { show: false } }]) {
+                    const { bar, unprojected } = await captureWith({ controls })
+                    expect(bar).toBeNull()
+                    expect(unprojected).toEqual([])
+                }
             })
 
             test('is null when the view is tilted past 10 degrees', async () => {
-                expect(await captureWith({
-                    controls: { scaleBar: { show: true } },
-                    pitch: 11,
-                    bar: { width: '80px', html: '500&nbsp;m' },
-                })).toBeNull()
+                const controls = { scaleBar: { show: true } }
+                expect((await captureWith({ controls, pitch: 11 })).bar).toBeNull()
+                expect((await captureWith({ controls, pitch: 10 })).bar).not.toBeNull()
             })
 
-            test('is null when the library has drawn no bar yet', async () => {
-                expect(await captureWith({ controls: { scaleBar: { show: true } } })).toBeNull()
+            test.each([
+                ['the container has no width', { containerWidth: 0 }],
+                ['the container has no height', { containerHeight: 0 }],
+                ['the two points are no distance apart', { meters: 0 }],
+            ])('is null when %s', async (_name, overrides) => {
+                const { bar } = await captureWith({ controls: { scaleBar: { show: true } }, ...overrides })
+                expect(bar).toBeNull()
             })
         })
 
